@@ -1,4 +1,5 @@
-import threading, queue, traceback
+import queue
+import threading
 
 class Consumer(threading.Thread):
     '''
@@ -97,3 +98,5 @@ class Consumer(threading.Thread):
         '''
         self._buffer.put(None)
         
+
+__all__ = ['Consumer']

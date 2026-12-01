@@ -1,13 +1,21 @@
-import threading, queue, time, logging
-import tvDatafeed 
+import logging
+import queue
+import threading
+import time
 from datetime import datetime as dt
+
 from dateutil.relativedelta import relativedelta as rd
+
+from .consumer import Consumer
+from .main import Interval, TvDatafeed
+from .seis import Seis
 
 logger = logging.getLogger(__name__)
 
-RETRY_LIMIT=50 # max number of retries to get valid data from tvDatafeed; TODO: think about creating a conf file for such parameters
+RETRY_LIMIT = 50  # max retries to get valid data from TradingView
 
-class TvDatafeedLive(tvDatafeed.TvDatafeed):
+
+class TvDatafeedLive(TvDatafeed):
     """                 
     Retrieve historic and live ticker data from TradingView.
     
@@ -82,34 +90,57 @@ class TvDatafeedLive(tvDatafeed.TvDatafeed):
             
             return None
             
+        @staticmethod
+        def _as_utc_naive(value):
+            if value is None:
+                return None
+            if hasattr(value, "to_pydatetime"):
+                value = value.to_pydatetime()
+            if getattr(value, "tzinfo", None) is not None:
+                try:
+                    from datetime import timezone
+
+                    return value.astimezone(timezone.utc).replace(tzinfo=None)
+                except Exception:
+                    return value.replace(tzinfo=None)
+            return value
+
         def wait(self):
-            # Wait until next interval(s) expire
-            # returns true after waiting, even if interrupted. Returns False only
-            # when interrupted for shutdown
-            if not self._trigger_quit: # if not quitting then we can clear interrupt before sarting the wait
-                self._trigger_interrupt.clear() # in case it was set by adding/removing new Seis
-            
-            self._trigger_dt=self._next_trigger_dt() # get new expiry datetime
-            
-            while True: # might need to restart waiting if trigger_dt changes and interrupted when waiting
-                wait_time=self._trigger_dt-dt.now() # calculate the time to next expiry
-                
-                if (interrupted := self._trigger_interrupt.wait(wait_time.total_seconds())) and self._trigger_quit: # if we received a shutdown event during waiting
-                    return False 
-                elif not interrupted: # if not interrupted then no more waiting needed
-                    self._trigger_interrupt.clear() # in case waiting was interrupted, but not quit - reset the event flag
+            # Wait until next interval(s) expire.
+            # Returns True after waiting (even if interrupted by a schedule change).
+            # Returns False only when interrupted for shutdown.
+            if not self._trigger_quit:
+                self._trigger_interrupt.clear()
+
+            self._trigger_dt = self._as_utc_naive(self._next_trigger_dt())
+
+            while True:
+                if self._trigger_dt is None:
+                    return not self._trigger_quit
+                wait_time = self._trigger_dt - dt.utcnow()
+                wait_seconds = max(wait_time.total_seconds(), 0)
+
+                interrupted = self._trigger_interrupt.wait(wait_seconds)
+                if interrupted and self._trigger_quit:
+                    return False
+                if not interrupted:
+                    self._trigger_interrupt.clear()
                     break
+                # interrupted by schedule change; recompute trigger
+                self._trigger_interrupt.clear()
+                self._trigger_dt = self._as_utc_naive(self._next_trigger_dt())
 
             return True
             
         def get_expired(self):
-            # return expired intervals in a list, update expiry values
-            expired_intervals=[]
+            # Return expired intervals and advance their next expiry.
+            expired_intervals = []
+            now = dt.utcnow()
             for interval, values in self.items():
-                if dt.now() >= values[1]:
+                expiry = self._as_utc_naive(values[1])
+                if expiry is not None and now >= expiry:
                     expired_intervals.append(interval)
-                    values[1]= values[1] + self._timeframes[interval] # add interval to get new expiry dt in future
-            
+                    values[1] = expiry + self._timeframes[interval]
             return expired_intervals
         
         def quit(self):
@@ -133,8 +164,8 @@ class TvDatafeedLive(tvDatafeed.TvDatafeed):
                 if update_dt is None:
                     raise ValueError("Missing update datetime for new interval group")
                 else:
-                    update_dt= update_dt + self._timeframes[seis.interval.value] # change the time to next update datetime (result will be datetime object)
-                    self.__setitem__(seis.interval.value, [[seis], update_dt]) 
+                    update_dt = self._as_utc_naive(update_dt) + self._timeframes[seis.interval.value]
+                    self.__setitem__(seis.interval.value, [[seis], update_dt])
                     
                     if (trigger_dt := self._next_trigger_dt()) != self._trigger_dt: # if new interval group expiry is sooner than current expiry being waited on
                         self._trigger_dt=trigger_dt
@@ -175,27 +206,31 @@ class TvDatafeedLive(tvDatafeed.TvDatafeed):
             
             return False
     
-    def __init__(self, username=None, password=None):
-        super().__init__(username, password)
-        
-        self._lock=threading.Lock()
-        self._main_thread = None  
-        self._sat = self._SeisesAndTrigger() 
+    def __init__(self, username=None, password=None, proxies=None):
+        super().__init__(username, password, proxies=proxies)
+
+        self._lock = threading.Lock()
+        self._main_thread = None
+        self._sat = self._SeisesAndTrigger()
     
     def _args_invalid(self, symbol, exchange):
-        # check if provided arguemnts are valid and that such
-        # symbol, exchange and interval set exists in TradingView
-        # 
-        # returns True if does not exist, False otherwise
-        result_list=self.search_symbol(symbol, exchange)
-        
-        if not result_list: # if does not exists then empty
+        """Return True when the symbol/exchange pair is not listed on TradingView."""
+        result_list = self.search_symbol(symbol, exchange)
+        if not result_list:
             return True
-        
+
+        wanted_symbol = str(symbol).upper()
+        wanted_exchange = str(exchange).upper()
         for item in result_list:
-            if item['symbol']==symbol and item['exchange']==exchange:
+            item_symbol = str(item.get("symbol", "")).upper()
+            item_exchange = str(item.get("exchange", "")).upper()
+            item_exchange_id = str(item.get("exchange_id", "")).upper()
+            if item_symbol == wanted_symbol and wanted_exchange in {
+                item_exchange,
+                item_exchange_id,
+            }:
                 return False
-        
+
         return True
     
     def new_seis(self, symbol, exchange, interval, timeout=-1): 
@@ -241,7 +276,7 @@ class TvDatafeedLive(tvDatafeed.TvDatafeed):
         if seis := self._sat.get_seis(symbol, exchange, interval): # if Seis with such parameters already exists then simply return that
             return seis
         
-        new_seis=tvDatafeed.Seis(symbol, exchange, interval)
+        new_seis = Seis(symbol, exchange, interval)
         
         if self._lock.acquire(timeout=timeout) is False:
             return False
@@ -344,7 +379,7 @@ class TvDatafeedLive(tvDatafeed.TvDatafeed):
             raise ValueError("Seis is not listed")
         
         # new consumer to hold callback related info
-        consumer=tvDatafeed.Consumer(seis, callback)
+        consumer = Consumer(seis, callback)
         if self._lock.acquire(timeout=timeout) is False:
             return False
         seis.add_consumer(consumer)     
@@ -401,21 +436,33 @@ class TvDatafeedLive(tvDatafeed.TvDatafeed):
             with self._lock:
                 for interval in self._sat.get_expired(): # returns a list of intervals that have expired
                     for seis in self._sat[interval]: # go through all the seises in this interval group 
-                        for _ in range(0, RETRY_LIMIT): # re-try maximum of RETRY_LIMIT times
-                            data=super().get_hist(seis.symbol, seis.exchange, interval=seis.interval, n_bars=2) # get_hist returns bars starting with currently open so need to read 2 to get first closed
-                            if data is not None: # check that we did get any data
-                                if seis.is_new_data(data): # check that it is new data not old 
-                                    data=data.drop(labels=data.index[1]) # drop the row (last) which has yet un-closed bar data 
+                        data = None
+                        for _ in range(0, RETRY_LIMIT):  # retry up to RETRY_LIMIT times
+                            data = super().get_hist(
+                                seis.symbol,
+                                seis.exchange,
+                                interval=seis.interval,
+                                n_bars=2,
+                            )  # 2 bars: [closed, currently open]
+                            if data is not None and len(data) >= 2:
+                                if seis.is_new_data(data):
+                                    data = data.drop(labels=data.index[1])
                                     break
-                            
-                            time.sleep(0.1) # little time before retrying
-                        else: # limit reached, print an error into logs and gracefully shut down the main loop and consumer threads
+
+                            time.sleep(0.1)
+                        else:
                             self._sat.quit()
-                            logger.critical("Failed to retrieve new data from TradingView")
-                        
-                        # push new data into all consumers that are expecting data for this Seis
-                        for consumer in seis.get_consumers():
-                            consumer.put(data)
+                            logger.critical(
+                                "Failed to retrieve new data from TradingView for %s:%s (%s)",
+                                seis.exchange,
+                                seis.symbol,
+                                seis.interval.value,
+                            )
+                            data = None
+
+                        if data is not None:
+                            for consumer in seis.get_consumers():
+                                consumer.put(data)
         
         # send a shutdown signal to all the callback threads
         with self._lock:
@@ -428,47 +475,52 @@ class TvDatafeedLive(tvDatafeed.TvDatafeed):
                 
             self._main_thread = None
     
-    def get_hist(self,  
+    def get_hist(
+        self,
         symbol: str,
         exchange: str = "NSE",
-        interval: tvDatafeed.Interval = tvDatafeed.Interval.in_daily,
+        interval: Interval = Interval.in_daily,
         n_bars: int = 10,
         fut_contract: int = None,
         extended_session: bool = False,
         timeout=-1,
-    ): 
-        '''
-        Get historical data
-        
-        Parameters
-        ----------
-        symbol : str
-            symbol name
-        exchange : str, optional 
-            exchange, not required if symbol is in format 
-            EXCHANGE:SYMBOL. Defaults to None.
-        interval : tvDatafeed.Interval, optional
-            chart interval. Defaults to Interval.in_daily
-        n_bars : int, optional
-            no of bars to download, max 5000. Defaults to 10.
-        fut_contract : int, optional
-            None for cash, 1 for continuous current contract in front,
-            2 for continuous next contract in front. Defaults to None.
-        extended_session : bool, optional 
-            regular session if False, extended session if True, 
-            Defaults to False.
+        timezone: str = "UTC",
+        align_daily_to_trading_day: bool = True,
+        open_interest: bool = False,
+        include_oi: bool = None,
+        include_open_interest: bool = None,
+        oi: bool = None,
+        **kwargs,
+    ):
+        """
+        Get historical data.
 
-        Returns
-        -------
-        pd.Dataframe
-            dataframe with sohlcv as columns. If timeout was specified 
-            and expired then False will be returned.
-        '''
+        This wraps :meth:`TvDatafeed.get_hist` with a lock so it is safe to
+        call while the live feed is running. All timezone/open-interest
+        options supported by ``TvDatafeed.get_hist`` are accepted and passed
+        through.
+        """
         if self._lock.acquire(timeout=timeout) is False:
             return False
-        data=super().get_hist(symbol, exchange, interval, n_bars, fut_contract, extended_session)
-        self._lock.release()
-        
+        try:
+            data = super().get_hist(
+                symbol=symbol,
+                exchange=exchange,
+                interval=interval,
+                n_bars=n_bars,
+                fut_contract=fut_contract,
+                extended_session=extended_session,
+                timezone=timezone,
+                align_daily_to_trading_day=align_daily_to_trading_day,
+                open_interest=open_interest,
+                include_oi=include_oi,
+                include_open_interest=include_open_interest,
+                oi=oi,
+                **kwargs,
+            )
+        finally:
+            self._lock.release()
+
         return data
        
     def __del__(self):
@@ -486,3 +538,6 @@ class TvDatafeedLive(tvDatafeed.TvDatafeed):
         if self._main_thread is not None:
             self.__del__()  
         
+
+
+__all__ = ['TvDatafeedLive']

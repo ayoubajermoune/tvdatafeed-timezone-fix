@@ -718,6 +718,12 @@ class TvDatafeed:
         if timezone != "exchange":
             try:
                 zoneinfo.ZoneInfo(timezone)
+            except zoneinfo.ZoneInfoNotFoundError:
+                raise ValueError(
+                    f"Unknown timezone {timezone!r}. Use 'exchange', 'UTC' or an "
+                    "IANA timezone name such as 'America/New_York', 'Africa/Cairo', "
+                    "'Asia/Riyadh'. On minimal Linux systems, install tzdata."
+                ) from None
             except Exception:
                 raise ValueError(
                     f"Invalid timezone {timezone!r}. Use 'exchange', 'UTC' or an "

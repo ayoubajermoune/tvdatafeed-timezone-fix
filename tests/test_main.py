@@ -146,7 +146,7 @@ def test_ohlcv_values_intact():
 
 def test_invalid_timezone_raises_without_network():
     tv = TvDatafeed.__new__(TvDatafeed)  # skip __init__ (no network)
-    with pytest.raises(ValueError, match="Invalid timezone"):
+    with pytest.raises(ValueError, match="Unknown timezone|Invalid timezone"):
         tv.get_hist("XAUUSD", "BLACKBULL", timezone="Not/AZone")
 
 def test_index_name_is_datetime():

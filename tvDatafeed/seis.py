@@ -1,5 +1,3 @@
-import tvDatafeed
-
 class Seis(object):
     """
     Symbol, exchange and interval data set
@@ -79,10 +77,10 @@ class Seis(object):
     def tvdatafeed(self, value):
         if (self._tvdatafeed) is not None:
             raise AttributeError("Cannot overwrite attribute, need to delete it first")
-        elif not isinstance(value, tvDatafeed.TvDatafeedLive):
-            raise ValueError("Argument must be instance of TvDatafeed") 
+        elif not hasattr(value, "new_consumer") or not hasattr(value, "del_seis"):
+            raise ValueError("Argument must be a TvDatafeedLive-compatible instance")
         else:
-            self._tvdatafeed=value
+            self._tvdatafeed = value
     
     @tvdatafeed.deleter
     def tvdatafeed(self):
@@ -254,3 +252,5 @@ class Seis(object):
         '''
         return self._consumers
     
+
+__all__ = ['Seis']
